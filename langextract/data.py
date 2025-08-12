@@ -170,11 +170,13 @@ class AnnotatedDocument:
       set.
     extractions: List of extractions in the document.
     text: Raw text representation of the document.
+    chunks: List of annotated chunks in the document.
     tokenized_text: Tokenized text of the document, computed from `text`.
   """
 
   extractions: list[Extraction] | None = None
   text: str | None = None
+  chunks: list["AnnotatedChunk"] | None = None
   _document_id: str | None = dataclasses.field(
       default=None, init=False, repr=False, compare=False
   )
@@ -188,9 +190,11 @@ class AnnotatedDocument:
       document_id: str | None = None,
       extractions: list[Extraction] | None = None,
       text: str | None = None,
+      chunks: list["AnnotatedChunk"] | None = None,
   ):
     self.extractions = extractions
     self.text = text
+    self.chunks = chunks
     self._document_id = document_id
 
   @property
@@ -214,6 +218,21 @@ class AnnotatedDocument:
   @tokenized_text.setter
   def tokenized_text(self, value: tokenizer.TokenizedText) -> None:
     self._tokenized_text = value
+
+@dataclasses.dataclass
+class AnnotatedChunk:
+  """Represents an annotated chunk of text.
+
+  Attributes:
+    chunk_index: The sequential index of the chunk within the document.
+    text: The raw text of the chunk.
+    extractions: A list of extractions found within this chunk.
+  """
+
+  chunk_index: int
+  text: str
+  extractions: list[Extraction]
+
 
 
 class FormatType(enum.Enum):

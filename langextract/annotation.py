@@ -26,6 +26,7 @@ Usage example:
 from collections.abc import Iterable, Iterator, Sequence
 import itertools
 import time
+import copy
 
 from absl import logging
 
@@ -232,7 +233,7 @@ class Annotator:
       ValueError: If there are no scored outputs during inference.
     """
 
-    if extraction_passes == 1:
+    if extraction_passes <= 1:
       yield from self._annotate_documents_single_pass(
           documents, resolver, max_char_buffer, batch_length, debug, **kwargs
       )
@@ -266,6 +267,7 @@ class Annotator:
       return
 
     annotated_extractions: list[data.Extraction] = []
+    annotated_chunks: list[data.AnnotatedChunk] = []
     chunk_iter = _document_chunk_iterator(doc_iter_for_chunks, max_char_buffer)
 
     batches = chunking.make_batches_of_textchunk(chunk_iter, batch_length)
@@ -277,6 +279,7 @@ class Annotator:
     )
 
     chars_processed = 0
+    chunk_index_counter = 0
 
     for index, batch in enumerate(progress_bar):
       logging.info("Processing batch %d with length %d", index, len(batch))
@@ -340,9 +343,12 @@ class Annotator:
               document_id=curr_document.document_id,
               extractions=annotated_extractions,
               text=curr_document.text,
+              chunks=annotated_chunks,
           )
           yield annotated_doc
           annotated_extractions.clear()
+          annotated_chunks.clear()
+          chunk_index_counter = 0
 
           curr_document = next(doc_iter, None)
           assert curr_document is not None, (
@@ -356,10 +362,13 @@ class Annotator:
         annotated_chunk_extractions = resolver.resolve(
             top_inference_result, debug=debug, **kwargs
         )
+
         chunk_text = text_chunk.chunk_text
         token_offset = text_chunk.token_interval.start_index
         char_offset = text_chunk.char_interval.start_pos
 
+        # Align the extractions. This modifies them in-place, adding alignment
+        # status and making char intervals document-relative.
         aligned_extractions = resolver.align(
             annotated_chunk_extractions,
             chunk_text,
@@ -367,8 +376,45 @@ class Annotator:
             char_offset,
             **kwargs,
         )
+        # Convert generator to list to allow multiple iterations.
+        aligned_extractions_list = list(aligned_extractions)
+        annotated_extractions.extend(aligned_extractions_list)
 
-        annotated_extractions.extend(aligned_extractions)
+        # Now, create the extractions for the chunk. We use a deepcopy of the
+        # aligned extractions and revert the character offset.
+        chunk_extractions = []
+        for extraction in aligned_extractions_list:
+          new_char_interval = None
+          if extraction.char_interval:
+            new_char_interval = data.CharInterval(
+                start_pos=extraction.char_interval.start_pos - char_offset,
+                end_pos=extraction.char_interval.end_pos - char_offset,
+            )
+
+          new_extraction = data.Extraction(
+              extraction_class=extraction.extraction_class,
+              extraction_text=extraction.extraction_text,
+              char_interval=new_char_interval,
+              alignment_status=extraction.alignment_status,
+              extraction_index=extraction.extraction_index,
+              group_index=extraction.group_index,
+              description=extraction.description,
+              attributes=copy.deepcopy(extraction.attributes)
+              if extraction.attributes
+              else None,
+          )
+          new_extraction.token_interval = extraction.token_interval
+          chunk_extractions.append(new_extraction)
+
+        # Create AnnotatedChunk with the corrected extractions
+        annotated_chunks.append(
+            data.AnnotatedChunk(
+                chunk_index=chunk_index_counter,
+                text=text_chunk.chunk_text,
+                extractions=chunk_extractions,
+            )
+        )
+        chunk_index_counter += 1
 
     progress_bar.close()
 
@@ -383,6 +429,7 @@ class Annotator:
           document_id=curr_document.document_id,
           extractions=annotated_extractions,
           text=curr_document.text,
+          chunks=annotated_chunks,
       )
 
       yield annotated_doc
@@ -410,6 +457,7 @@ class Annotator:
     document_list = list(documents)
 
     document_extractions_by_pass: dict[str, list[list[data.Extraction]]] = {}
+    document_chunks_by_pass: dict[str, list[list[data.AnnotatedChunk]]] = {}
     document_texts: dict[str, str] = {}
 
     for pass_num in range(extraction_passes):
@@ -429,16 +477,21 @@ class Annotator:
 
         if doc_id not in document_extractions_by_pass:
           document_extractions_by_pass[doc_id] = []
+          document_chunks_by_pass[doc_id] = []
           document_texts[doc_id] = annotated_doc.text or ""
 
         document_extractions_by_pass[doc_id].append(
             annotated_doc.extractions or []
         )
+        document_chunks_by_pass[doc_id].append(annotated_doc.chunks or [])
 
     for doc_id, all_pass_extractions in document_extractions_by_pass.items():
       merged_extractions = _merge_non_overlapping_extractions(
           all_pass_extractions
       )
+
+      all_pass_chunks = document_chunks_by_pass[doc_id]
+      merged_chunks = self._merge_chunks_from_passes(all_pass_chunks)
 
       if debug:
         total_extractions = sum(
@@ -457,9 +510,50 @@ class Annotator:
           document_id=doc_id,
           extractions=merged_extractions,
           text=document_texts[doc_id],
+          chunks=merged_chunks,
       )
 
     logging.info("Sequential extraction passes completed.")
+
+  def _merge_chunks_from_passes(
+      self, all_pass_chunks: list[list[data.AnnotatedChunk]]
+  ) -> list[data.AnnotatedChunk]:
+    """Merges extractions within chunks from multiple passes."""
+    if not all_pass_chunks:
+      return []
+
+    # Group chunks by chunk_index
+    chunks_by_index: dict[int, list[data.AnnotatedChunk]] = {}
+    for pass_chunks in all_pass_chunks:
+      for chunk in pass_chunks:
+        if chunk.chunk_index not in chunks_by_index:
+          chunks_by_index[chunk.chunk_index] = []
+        chunks_by_index[chunk.chunk_index].append(chunk)
+
+    merged_chunks: list[data.AnnotatedChunk] = []
+    for chunk_index, chunks_to_merge in sorted(chunks_by_index.items()):
+      # The text should be the same for all chunks with the same index
+      chunk_text = chunks_to_merge[0].text
+
+      # Collect all extractions for this chunk index from all passes
+      extractions_from_all_passes_for_chunk = [
+          chunk.extractions for chunk in chunks_to_merge
+      ]
+
+      # Merge the extractions for this chunk
+      merged_chunk_extractions = _merge_non_overlapping_extractions(
+          extractions_from_all_passes_for_chunk
+      )
+
+      merged_chunks.append(
+          data.AnnotatedChunk(
+              chunk_index=chunk_index,
+              text=chunk_text,
+              extractions=merged_chunk_extractions,
+          )
+      )
+
+    return merged_chunks
 
   def annotate_text(
       self,
@@ -540,4 +634,5 @@ class Annotator:
         document_id=annotations[0].document_id,
         extractions=annotations[0].extractions,
         text=annotations[0].text,
+        chunks=annotations[0].chunks,
     )
